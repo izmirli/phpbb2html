@@ -119,11 +119,15 @@ python phpbb2html.py [URL] [OPTIONS]
 **Arguments:**
 
 * `url`: Base URL of the phpBB forum.
-* `--output`, `-o`: Directory to save static files (default: `./output`).
-* `--username`, `-u`: Forum username (optional).
-* `--password`, `-p`: Forum password (optional).
+* `--output`, `-o`: Directory to save static files (default: `./html-forum`).
+* `--authenticate`, `-a`: Activate authenticated user mode (uses `.env` or prompts interactively).
 * `--concurrency`, `-c`: Max concurrent requests (default: 5).
-* `--imgs`, `-i`: Save images as well (optional).
+* `--imgs`, `-i`: Save static assets (CSS/images) keeping directory structure.
+* `--forum-id`, `-f`: Restricts crawl scope to a specific sub-forum ID.
+* `--redo`: Start fresh crawl, ignoring previous progress.
+* `--console-log-level`: Logging level for console output (DEBUG, INFO, WARNING, ERROR, CRITICAL, NONE) (default: WARNING).
+* `--file-log-level`: Logging level for file output (DEBUG, INFO, WARNING, ERROR, CRITICAL, NONE) (default: INFO).
+* `--max-pages`, `-m`: Limit the maximum number of pages to crawl (perfect for trial runs).
 
 ## 7. Error Handling
 

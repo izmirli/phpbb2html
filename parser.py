@@ -1,0 +1,391 @@
+import re
+import urllib.parse
+from lxml import html
+import logging
+import os
+from typing import Optional, Tuple, Set, List, Dict
+
+logger = logging.getLogger("phpbb2html")
+
+class Parser:
+    def __init__(self, base_url: str, save_assets: bool = False):
+        self.base_url = base_url if base_url.endswith('/') else base_url + '/'
+        self.parsed_base = urllib.parse.urlparse(self.base_url)
+        self.save_assets = save_assets
+        
+        # Keep track of assets to download: tuples of (absolute_url, local_relative_path)
+        self.assets_to_download: Set[Tuple[str, str]] = set()
+        
+        # Keep track of internal links found during parsing: tuples of (absolute_url, canonical_name, page_type)
+        self.discovered_links: Set[Tuple[str, str, str]] = set()
+
+    @staticmethod
+    def detect_encoding(raw_bytes: bytes, headers: Optional[dict] = None) -> str:
+        """Detects the encoding from HTTP headers and meta tags, falling back to utf-8."""
+        # 1. Check HTTP headers
+        if headers:
+            content_type = headers.get("content-type", "")
+            match = re.search(r"charset=([a-zA-Z0-9_-]+)", content_type, re.IGNORECASE)
+            if match:
+                return match.group(1).strip()
+
+        # 2. Check meta tags in raw bytes (within first 1024 bytes)
+        prefix = raw_bytes[:4096]
+        # Look for <meta charset="xxx">
+        match = re.search(b'charset=["\']?([a-zA-Z0-9_-]+)', prefix, re.IGNORECASE)
+        if match:
+            try:
+                return match.group(1).decode("ascii").strip()
+            except Exception:
+                pass
+
+        # 3. Fallback check for WINDOWS-1255 or UTF-8 signatures
+        if b"WINDOWS-1255" in prefix.upper():
+            return "windows-1255"
+        if b"UTF-8" in prefix.upper():
+            return "utf-8"
+
+        return "utf-8"
+
+    def canonicalize_url(self, url: str) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Canonicalizes an internal phpBB URL.
+        Returns:
+            Tuple of (canonical_filename_with_extension, page_type)
+            Returns (None, None) if the URL is external or not a standard forum link.
+        """
+        # Resolve to absolute first
+        abs_url = urllib.parse.urljoin(self.base_url, url)
+        parsed_url = urllib.parse.urlparse(abs_url)
+
+        # Check if it belongs to the same domain and forum directory path
+        if parsed_url.netloc.lower() != self.parsed_base.netloc.lower():
+            return None, None
+            
+        if not parsed_url.path.startswith(self.parsed_base.path):
+            return None, None
+
+        # Extract file basename (e.g., viewtopic.php)
+        basename = os.path.basename(parsed_url.path)
+        if not basename:
+            basename = "index.php"
+
+        params = urllib.parse.parse_qs(parsed_url.query)
+
+        # 1. index.php
+        if basename == "index.php":
+            return "index.html", "index"
+
+        # 2. viewforum.php
+        elif basename == "viewforum.php":
+            f_val = params.get("f")
+            if f_val:
+                forum_id = f_val[0]
+                start_val = params.get("start")
+                start = start_val[0] if start_val else "0"
+                return f"forum_{forum_id}_start_{start}.html", "forum"
+
+        # 3. viewtopic.php
+        elif basename == "viewtopic.php":
+            # Handle direct post link (p=xxxx) -> check if it has anchor
+            p_val = params.get("p")
+            t_val = params.get("t")
+            anchor = f"#{parsed_url.fragment}" if parsed_url.fragment else ""
+            
+            if t_val:
+                topic_id = t_val[0]
+                start_val = params.get("start")
+                start = start_val[0] if start_val else "0"
+                return f"topic_{topic_id}_start_{start}.html{anchor}", "topic"
+            elif p_val:
+                # If it's a post ID only, we don't know the topic or page unless we query the DB or server.
+                # In phpBB, a link viewtopic.php?p=8044#8044 is a jump-to-post.
+                # In norm_page_algo.txt, we have viewtopic.php?p=8044#8044 -> #8044 (same page anchor jump).
+                # We return it as an anchor-only canonical representation if t is missing.
+                post_id = p_val[0]
+                return f"#{post_id}", "post_anchor"
+
+        # 4. profile.php
+        elif basename == "profile.php":
+            mode_val = params.get("mode")
+            # Only support viewprofile
+            if mode_val and mode_val[0] == "viewprofile":
+                u_val = params.get("u")
+                if u_val:
+                    return f"profile_{u_val[0]}.html", "profile"
+            return None, None
+
+        # 5. memberlist.php
+        elif basename == "memberlist.php":
+            start_val = params.get("start")
+            start = start_val[0] if start_val else "0"
+            return f"memberlist_start_{start}.html", "memberlist"
+
+        # 6. search.php (Only allow search_author)
+        elif basename == "search.php":
+            author_val = params.get("search_author")
+            if author_val:
+                # Make safe for file names (unquote and strip characters)
+                author = urllib.parse.unquote(author_val[0]).strip()
+                # Clean filename characters (keep alphanumeric, Hebrew, spaces, underscores, dashes)
+                safe_author = re.sub(r'[^\w\s\u0590-\u05FF-]', '_', author)
+                start_val = params.get("start")
+                start = start_val[0] if start_val else "0"
+                return f"search_author_{safe_author}_start_{start}.html", "search_author"
+
+        return None, None
+
+    def get_relative_site_path(self, url: str) -> str:
+        """
+        Calculates relative path for site links that are NOT internal forum links.
+        Example: If base_url is 'https://movies.israel.net/forumnew/'
+        and link is 'https://movies.israel.net/main.html',
+        return '../main.html'.
+        """
+        abs_url = urllib.parse.urljoin(self.base_url, url)
+        parsed_url = urllib.parse.urlparse(abs_url)
+
+        # Check if same site
+        if parsed_url.netloc.lower() != self.parsed_base.netloc.lower():
+            return url
+
+        # Calculate relative path from the forum base directory
+        # Let's count directories in base_url path
+        forum_path = self.parsed_base.path
+        if not forum_path.endswith('/'):
+            forum_path = os.path.dirname(forum_path) + '/'
+            
+        target_path = parsed_url.path
+        
+        # Calculate how many levels up to go to reach the common site root or directory
+        # Since we save all output HTML directly in output/ folder, the relative structure to the actual web server remains identical.
+        # Let's use os.path.relpath to compute the relative directory from forum_path to target_path
+        # E.g. relpath from '/forumnew/' to '/main.html' is '../main.html'
+        # First ensure they are treated as paths
+        forum_dir = forum_path
+        if forum_dir.startswith('/'):
+            forum_dir = forum_dir[1:]
+        target_file = target_path
+        if target_file.startswith('/'):
+            target_file = target_file[1:]
+            
+        # Count slashes in forum_dir
+        levels_up = forum_dir.count('/')
+        prefix = "../" * levels_up if levels_up > 0 else ""
+        
+        # Construct the target path relative to the root
+        rel_path = prefix + target_file
+        
+        # Append query/fragment if exists
+        query_str = f"?{parsed_url.query}" if parsed_url.query else ""
+        fragment_str = f"#{parsed_url.fragment}" if parsed_url.fragment else ""
+        
+        return rel_path + query_str + fragment_str
+
+    def _should_remove_link(self, href: str) -> bool:
+        """Checks if a dynamic link (e.g. posting, PM, modcp, register) should be completely removed."""
+        parsed = urllib.parse.urlparse(urllib.parse.urljoin(self.base_url, href))
+        basename = os.path.basename(parsed.path)
+        
+        if basename in ["posting.php", "privmsg.php", "modcp.php", "login.php"]:
+            return True
+            
+        # Remove general search.php links, EXCEPT search_author
+        if basename == "search.php":
+            params = urllib.parse.parse_qs(parsed.query)
+            if "search_author" not in params:
+                return True
+            
+        # Also remove profile.php links that are editprofile or register
+        if basename == "profile.php":
+            params = urllib.parse.parse_qs(parsed.query)
+            mode = params.get("mode", [""])[0]
+            if mode in ["register", "editprofile", "sendpassword"]:
+                return True
+                
+        return False
+
+    def normalize_html(self, html_unicode: str) -> str:
+        """Normalizes and cleans the HTML document using lxml XPaths and relative rewriting."""
+        try:
+            doc = html.fromstring(html_unicode)
+        except Exception as e:
+            logger.error(f"Failed to parse HTML with lxml: {e}")
+            return html_unicode
+
+        # --- XPath removals as per requirements ---
+        
+        # 0. head-link elements of forum navigation: //head/link[not(@rel="stylesheet")]
+        for link in doc.xpath('//head/link[not(translate(@rel, "STYLESHEET", "stylesheet")="stylesheet")]'):
+            link.getparent().remove(link)
+
+        # 1. top forum main menu: //span[@class="mainmenu"]/ancestor::table[1]
+        for tbl in doc.xpath('//span[@class="mainmenu"]/ancestor::table[1]'):
+            if tbl.getparent() is not None:
+                tbl.getparent().remove(tbl)
+
+        # 2. catHead table row: //td[@class="catHead"]/ancestor::tr[1]
+        for tr in doc.xpath('//td[@class="catHead"]/ancestor::tr[1]'):
+            if tr.getparent() is not None:
+                tr.getparent().remove(tr)
+
+        # 3. catBottom table row: //td[@class="catBottom"]/ancestor::tr[1]
+        for tr in doc.xpath('//td[@class="catBottom"]/ancestor::tr[1]'):
+            if tr.getparent() is not None:
+                tr.getparent().remove(tr)
+
+        # 4. footer actions table: //form[@name="jumpbox"]/ancestor::table[1] or contains login
+        # Also remove any forms that action login.php
+        for tbl in doc.xpath('//form[@name="jumpbox"]/ancestor::table[1]'):
+            if tbl.getparent() is not None:
+                tbl.getparent().remove(tbl)
+
+        for form in doc.xpath('//form[contains(@action, "login.php") or contains(@action, "search.php")]'):
+            if form.getparent() is not None:
+                form.getparent().remove(form)
+
+        # 4b. Remove groupcp.php links along with their ancestor span[@class="gensmall"]
+        for span in doc.xpath('//a[contains(@href, "groupcp.php")]/ancestor::span[@class="gensmall"]'):
+            if span.getparent() is not None:
+                span.getparent().remove(span)
+
+        # 5. forum cr span: //span[@class="copyright"]
+        # Remove copyright spans entirely
+        for span in doc.xpath('//span[@class="copyright"]'):
+            # Also look for parent td or cells to clean up
+            parent = span.getparent()
+            if parent is not None:
+                parent.remove(span)
+
+        # 6. Google analytics scripts/comments
+        # We find comments containing "Google analytics" and scripts
+        comments = doc.xpath('//comment()[contains(., "Google analytics")]')
+        for comment in comments:
+            # Remove following sibling scripts if they look like GA
+            curr = comment.getnext()
+            for _ in range(3):
+                if curr is not None and curr.tag == 'script':
+                    nxt = curr.getnext()
+                    curr.getparent().remove(curr)
+                    curr = nxt
+                else:
+                    break
+            comment.getparent().remove(comment)
+            
+        # Clean any script elements with GA references
+        for script in doc.xpath('//script'):
+            text = script.text or ""
+            if "google-analytics.com" in text or "GoogleAnalyticsObject" in text or "_gat" in text:
+                if script.getparent() is not None:
+                    script.getparent().remove(script)
+
+        # --- Link Rewriting & Deletion ---
+        
+        # Process all anchors
+        for a in doc.xpath('//a'):
+            href = a.attrib.get('href')
+            if not href:
+                continue
+
+            # Check if it is a dynamic action link to be completely removed
+            if self._should_remove_link(href):
+                # completely remove the anchor element or replace it with its text depending on layout
+                # Usually we remove the element completely or remove from parent
+                parent = a.getparent()
+                if parent is not None:
+                    # If this anchor has an image inside it, remove the anchor entirely
+                    if len(a.xpath('.//img')) > 0:
+                        parent.remove(a)
+                    else:
+                        # Otherwise replace anchor with empty string/text or remove it
+                        parent.remove(a)
+                continue
+
+            # Check if it's an internal forum link
+            canonical, page_type = self.canonicalize_url(href)
+            if canonical:
+                a.attrib['href'] = canonical
+                abs_url = urllib.parse.urljoin(self.base_url, href)
+                self.discovered_links.add((abs_url, canonical, page_type))
+            else:
+                # Check if it is a site link (non-forum link)
+                abs_url = urllib.parse.urljoin(self.base_url, href)
+                parsed_url = urllib.parse.urlparse(abs_url)
+                
+                if parsed_url.netloc.lower() == self.parsed_base.netloc.lower():
+                    # Same site link -> convert to relative site link
+                    a.attrib['href'] = self.get_relative_site_path(href)
+                else:
+                    # External link -> add blank/nofollow
+                    a.attrib['target'] = '_blank'
+                    a.attrib['rel'] = 'nofollow'
+
+        # --- Asset Processing (CSS and Images) ---
+        
+        if self.save_assets:
+            # Process Stylesheets
+            for link in doc.xpath('//link[translate(@rel, "STYLESHEET", "stylesheet")="stylesheet"]'):
+                href = link.attrib.get('href')
+                if href:
+                    abs_asset = urllib.parse.urljoin(self.base_url, href)
+                    parsed_asset = urllib.parse.urlparse(abs_asset)
+                    if parsed_asset.netloc.lower() == self.parsed_base.netloc.lower():
+                        # We save it locally keeping relative structure
+                        # Make local relative path from URL path
+                        local_path = parsed_asset.path.lstrip('/')
+                        # Remove base path prefix if present
+                        base_path_stripped = self.parsed_base.path.lstrip('/')
+                        if local_path.startswith(base_path_stripped):
+                            local_path = local_path[len(base_path_stripped):]
+                        
+                        self.assets_to_download.add((abs_asset, local_path))
+                        link.attrib['href'] = local_path
+
+            # Process Images
+            for img in doc.xpath('//img'):
+                src = img.attrib.get('src')
+                if src:
+                    abs_asset = urllib.parse.urljoin(self.base_url, src)
+                    parsed_asset = urllib.parse.urlparse(abs_asset)
+                    if parsed_asset.netloc.lower() == self.parsed_base.netloc.lower():
+                        local_path = parsed_asset.path.lstrip('/')
+                        base_path_stripped = self.parsed_base.path.lstrip('/')
+                        if local_path.startswith(base_path_stripped):
+                            local_path = local_path[len(base_path_stripped):]
+                        
+                        self.assets_to_download.add((abs_asset, local_path))
+                        img.attrib['src'] = local_path
+
+            # Process Input Images
+            for inp in doc.xpath('//input[@type="image"]'):
+                src = inp.attrib.get('src')
+                if src:
+                    abs_asset = urllib.parse.urljoin(self.base_url, src)
+                    parsed_asset = urllib.parse.urlparse(abs_asset)
+                    if parsed_asset.netloc.lower() == self.parsed_base.netloc.lower():
+                        local_path = parsed_asset.path.lstrip('/')
+                        base_path_stripped = self.parsed_base.path.lstrip('/')
+                        if local_path.startswith(base_path_stripped):
+                            local_path = local_path[len(base_path_stripped):]
+                        
+                        self.assets_to_download.add((abs_asset, local_path))
+                        inp.attrib['src'] = local_path
+
+        # --- Ensure UTF-8 Meta Tag is present and correct ---
+        
+        # Remove any old Content-Type meta tags
+        for meta in doc.xpath('//meta[translate(@http-equiv, "CONTENT-TYPE", "content-type")="content-type"]'):
+            meta.getparent().remove(meta)
+        for meta in doc.xpath('//meta[@charset]'):
+            meta.getparent().remove(meta)
+
+        # Create new <meta charset="utf-8">
+        head_tags = doc.xpath('//head')
+        if head_tags:
+            meta_utf8 = html.Element('meta', charset='utf-8')
+            head_tags[0].insert(0, meta_utf8)
+
+        # Return clean HTML string
+        return html.tostring(doc, encoding='unicode', method='html')
+
+
