@@ -20,6 +20,7 @@ class Storage:
             canonical_name TEXT UNIQUE NOT NULL,
             status TEXT DEFAULT 'PENDING',
             parent_sub_forum_id INTEGER,
+            priority INTEGER DEFAULT 2,
             http_status INTEGER,
             error_msg TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -28,6 +29,7 @@ class Storage:
         
         CREATE INDEX IF NOT EXISTS idx_pages_status ON pages(status);
         CREATE INDEX IF NOT EXISTS idx_pages_canonical ON pages(canonical_name);
+        CREATE INDEX IF NOT EXISTS idx_pages_priority_id ON pages(priority, id);
         """
         
         trigger = """
@@ -42,6 +44,11 @@ class Storage:
         try:
             with conn:
                 conn.executescript(schema)
+                # Try to add priority column if it does not exist (for backwards compatibility migration)
+                try:
+                    conn.execute("ALTER TABLE pages ADD COLUMN priority INTEGER DEFAULT 2")
+                except sqlite3.OperationalError:
+                    pass  # Column already exists
                 try:
                     conn.execute(trigger)
                 except sqlite3.OperationalError:
@@ -49,17 +56,17 @@ class Storage:
         finally:
             conn.close()
 
-    def add_to_queue(self, original_url: str, canonical_name: str, parent_sub_forum_id: Optional[int] = None) -> bool:
+    def add_to_queue(self, original_url: str, canonical_name: str, parent_sub_forum_id: Optional[int] = None, priority: int = 2) -> bool:
         """Adds a URL to the crawl queue if the canonical name does not exist yet."""
         query = """
-        INSERT INTO pages (original_url, canonical_name, status, parent_sub_forum_id)
-        VALUES (?, ?, 'PENDING', ?)
+        INSERT INTO pages (original_url, canonical_name, status, parent_sub_forum_id, priority)
+        VALUES (?, ?, 'PENDING', ?, ?)
         ON CONFLICT(canonical_name) DO NOTHING
         """
         conn = self._get_conn()
         try:
             with conn:
-                cursor = conn.execute(query, (original_url, canonical_name, parent_sub_forum_id))
+                cursor = conn.execute(query, (original_url, canonical_name, parent_sub_forum_id, priority))
                 return cursor.rowcount > 0
         finally:
             conn.close()
@@ -70,7 +77,7 @@ class Storage:
         SELECT id, original_url, canonical_name, status, parent_sub_forum_id
         FROM pages
         WHERE status = 'PENDING'
-        ORDER BY id ASC
+        ORDER BY priority ASC, id ASC
         LIMIT 1
         """
         conn = self._get_conn()

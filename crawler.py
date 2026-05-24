@@ -13,6 +13,7 @@ class Crawler:
         self.base_url = base_url if base_url.endswith('/') else base_url + '/'
         self.semaphore = asyncio.Semaphore(concurrency)
         self.timeout = httpx.Timeout(timeout_secs, connect=5.0)
+        self.last_encoding = "utf-8"
         
         # httpx client with redirected following enabled and cookie jar persistence
         self.client = httpx.AsyncClient(
@@ -28,6 +29,13 @@ class Crawler:
     async def fetch_page_raw(self, url: str) -> Tuple[bytes, dict, int]:
         """Fetches a page as raw bytes and returns (bytes, headers, status_code)."""
         abs_url = urllib.parse.urljoin(self.base_url, url)
+        parsed = urllib.parse.urlparse(abs_url)
+        parsed_base = urllib.parse.urlparse(self.base_url)
+        if parsed.netloc.lower() == parsed_base.netloc.lower():
+            if parsed.scheme != parsed_base.scheme:
+                parsed = parsed._replace(scheme=parsed_base.scheme)
+                abs_url = urllib.parse.urlunparse(parsed)
+
         async with self.semaphore:
             logger.debug(f"Fetching: {abs_url}")
             response = await self.client.get(abs_url)
@@ -41,6 +49,7 @@ class Crawler:
         try:
             content_bytes, headers, status_code = await self.fetch_page_raw(url)
             encoding = Parser.detect_encoding(content_bytes, headers)
+            self.last_encoding = encoding
             logger.debug(f"Detected encoding '{encoding}' for {url}")
             
             try:
@@ -56,6 +65,13 @@ class Crawler:
 
     async def download_asset(self, abs_url: str) -> bytes:
         """Downloads an asset (image, stylesheet, etc.) as raw bytes."""
+        parsed = urllib.parse.urlparse(abs_url)
+        parsed_base = urllib.parse.urlparse(self.base_url)
+        if parsed.netloc.lower() == parsed_base.netloc.lower():
+            if parsed.scheme != parsed_base.scheme:
+                parsed = parsed._replace(scheme=parsed_base.scheme)
+                abs_url = urllib.parse.urlunparse(parsed)
+
         async with self.semaphore:
             logger.debug(f"Downloading asset: {abs_url}")
             response = await self.client.get(abs_url)

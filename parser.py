@@ -8,16 +8,29 @@ from typing import Optional, Tuple, Set, List, Dict
 logger = logging.getLogger("phpbb2html")
 
 class Parser:
-    def __init__(self, base_url: str, save_assets: bool = False):
+    def __init__(self, base_url: str, save_assets: bool = False, crawl_author_search: bool = False):
         self.base_url = base_url if base_url.endswith('/') else base_url + '/'
         self.parsed_base = urllib.parse.urlparse(self.base_url)
         self.save_assets = save_assets
+        self.crawl_author_search = crawl_author_search
+        self.current_encoding = "utf-8"
+        self.current_canonical_name = None
         
         # Keep track of assets to download: tuples of (absolute_url, local_relative_path)
         self.assets_to_download: Set[Tuple[str, str]] = set()
         
         # Keep track of internal links found during parsing: tuples of (absolute_url, canonical_name, page_type)
         self.discovered_links: Set[Tuple[str, str, str]] = set()
+
+    def resolve_internal_url(self, url: str) -> str:
+        """Resolves url to absolute, forcing its scheme to match base scheme if same domain."""
+        abs_url = urllib.parse.urljoin(self.base_url, url)
+        parsed = urllib.parse.urlparse(abs_url)
+        if parsed.netloc.lower() == self.parsed_base.netloc.lower():
+            if parsed.scheme != self.parsed_base.scheme:
+                parsed = parsed._replace(scheme=self.parsed_base.scheme)
+                abs_url = urllib.parse.urlunparse(parsed)
+        return abs_url
 
     @staticmethod
     def detect_encoding(raw_bytes: bytes, headers: Optional[dict] = None) -> str:
@@ -55,7 +68,7 @@ class Parser:
             Returns (None, None) if the URL is external or not a standard forum link.
         """
         # Resolve to absolute first
-        abs_url = urllib.parse.urljoin(self.base_url, url)
+        abs_url = self.resolve_internal_url(url)
         parsed_url = urllib.parse.urlparse(abs_url)
 
         # Check if it belongs to the same domain and forum directory path
@@ -70,7 +83,8 @@ class Parser:
         if not basename:
             basename = "index.php"
 
-        params = urllib.parse.parse_qs(parsed_url.query)
+        enc = getattr(self, "current_encoding", "utf-8")
+        params = urllib.parse.parse_qs(parsed_url.query, encoding=enc)
 
         # 1. index.php
         if basename == "index.php":
@@ -133,6 +147,17 @@ class Parser:
                 start = start_val[0] if start_val else "0"
                 return f"search_author_{safe_author}_start_{start}.html", "search_author"
 
+            # If it's a search_id link on a search_author page, map it to search_author
+            search_id_val = params.get("search_id")
+            current_canonical = getattr(self, "current_canonical_name", None)
+            if search_id_val and current_canonical:
+                match = re.match(r"search_author_(.*)_start_\d+\.html", current_canonical)
+                if match:
+                    safe_author = match.group(1)
+                    start_val = params.get("start")
+                    start = start_val[0] if start_val else "0"
+                    return f"search_author_{safe_author}_start_{start}.html", "search_author"
+
         return None, None
 
     def get_relative_site_path(self, url: str) -> str:
@@ -142,7 +167,7 @@ class Parser:
         and link is 'https://movies.israel.net/main.html',
         return '../main.html'.
         """
-        abs_url = urllib.parse.urljoin(self.base_url, url)
+        abs_url = self.resolve_internal_url(url)
         parsed_url = urllib.parse.urlparse(abs_url)
 
         # Check if same site
@@ -184,7 +209,7 @@ class Parser:
 
     def _should_remove_link(self, href: str) -> bool:
         """Checks if a dynamic link (e.g. posting, PM, modcp, register) should be completely removed."""
-        parsed = urllib.parse.urlparse(urllib.parse.urljoin(self.base_url, href))
+        parsed = urllib.parse.urlparse(self.resolve_internal_url(href))
         basename = os.path.basename(parsed.path)
         
         if basename in ["posting.php", "privmsg.php", "modcp.php", "login.php"]:
@@ -192,21 +217,38 @@ class Parser:
             
         # Remove general search.php links, EXCEPT search_author
         if basename == "search.php":
-            params = urllib.parse.parse_qs(parsed.query)
-            if "search_author" not in params:
-                return True
+            enc = getattr(self, "current_encoding", "utf-8")
+            params = urllib.parse.parse_qs(parsed.query, encoding=enc)
+            if "search_author" in params:
+                return not self.crawl_author_search
+                
+            # Keep search_id links if we are currently on a search_author page (for pagination)
+            if "search_id" in params:
+                if not self.crawl_author_search:
+                    return True
+                current_canonical = getattr(self, "current_canonical_name", None)
+                if current_canonical and re.match(r"search_author_(.*)_start_\d+\.html", current_canonical):
+                    return False
+            return True
             
         # Also remove profile.php links that are editprofile or register
         if basename == "profile.php":
-            params = urllib.parse.parse_qs(parsed.query)
+            enc = getattr(self, "current_encoding", "utf-8")
+            params = urllib.parse.parse_qs(parsed.query, encoding=enc)
             mode = params.get("mode", [""])[0]
             if mode in ["register", "editprofile", "sendpassword"]:
                 return True
                 
         return False
 
-    def normalize_html(self, html_unicode: str) -> str:
+    def normalize_html(self, html_unicode: str, encoding: str = "utf-8", canonical_name: Optional[str] = None) -> str:
         """Normalizes and cleans the HTML document using lxml XPaths and relative rewriting."""
+        self.current_encoding = encoding
+        self.current_canonical_name = canonical_name
+        
+        # Strip any leading <?xml ...?> XML declarations to avoid lxml Unicode string parsing errors
+        html_unicode = re.sub(r'^\s*<\?xml[^>]*\?>\s*', '', html_unicode, flags=re.IGNORECASE)
+        
         try:
             doc = html.fromstring(html_unicode)
         except Exception as e:
@@ -240,14 +282,25 @@ class Parser:
             if tbl.getparent() is not None:
                 tbl.getparent().remove(tbl)
 
+        # Also remove any forms that action login.php or search.php.
+        # If they wrap tables (e.g. search results or layout tables), unwrap them to keep the tables intact.
         for form in doc.xpath('//form[contains(@action, "login.php") or contains(@action, "search.php")]'):
-            if form.getparent() is not None:
-                form.getparent().remove(form)
+            if len(form.xpath('.//table')) > 0:
+                form.drop_tag()
+            else:
+                if form.getparent() is not None:
+                    form.getparent().remove(form)
 
         # 4b. Remove groupcp.php links along with their ancestor span[@class="gensmall"]
         for span in doc.xpath('//a[contains(@href, "groupcp.php")]/ancestor::span[@class="gensmall"]'):
             if span.getparent() is not None:
                 span.getparent().remove(span)
+
+        # 4c. Remove search_author links from profiles when crawl_author_search is disabled
+        if not self.crawl_author_search:
+            for a in doc.xpath('//a[contains(@href, "search.php?search_author=") and @class="genmed"]'):
+                if a.getparent() is not None:
+                    a.getparent().remove(a)
 
         # 5. forum cr span: //span[@class="copyright"]
         # Remove copyright spans entirely
@@ -305,11 +358,11 @@ class Parser:
             canonical, page_type = self.canonicalize_url(href)
             if canonical:
                 a.attrib['href'] = canonical
-                abs_url = urllib.parse.urljoin(self.base_url, href)
+                abs_url = self.resolve_internal_url(href)
                 self.discovered_links.add((abs_url, canonical, page_type))
             else:
                 # Check if it is a site link (non-forum link)
-                abs_url = urllib.parse.urljoin(self.base_url, href)
+                abs_url = self.resolve_internal_url(href)
                 parsed_url = urllib.parse.urlparse(abs_url)
                 
                 if parsed_url.netloc.lower() == self.parsed_base.netloc.lower():
@@ -327,54 +380,59 @@ class Parser:
             for link in doc.xpath('//link[translate(@rel, "STYLESHEET", "stylesheet")="stylesheet"]'):
                 href = link.attrib.get('href')
                 if href:
-                    abs_asset = urllib.parse.urljoin(self.base_url, href)
+                    abs_asset = self.resolve_internal_url(href)
                     parsed_asset = urllib.parse.urlparse(abs_asset)
                     if parsed_asset.netloc.lower() == self.parsed_base.netloc.lower():
-                        # We save it locally keeping relative structure
-                        # Make local relative path from URL path
-                        local_path = parsed_asset.path.lstrip('/')
-                        # Remove base path prefix if present
-                        base_path_stripped = self.parsed_base.path.lstrip('/')
-                        if local_path.startswith(base_path_stripped):
-                            local_path = local_path[len(base_path_stripped):]
-                        
-                        self.assets_to_download.add((abs_asset, local_path))
-                        link.attrib['href'] = local_path
+                        if parsed_asset.path.startswith(self.parsed_base.path):
+                            local_path = parsed_asset.path.lstrip('/')
+                            base_path_stripped = self.parsed_base.path.lstrip('/')
+                            if local_path.startswith(base_path_stripped):
+                                local_path = local_path[len(base_path_stripped):]
+                            self.assets_to_download.add((abs_asset, local_path))
+                            link.attrib['href'] = local_path
+                        else:
+                            link.attrib['href'] = self.get_relative_site_path(href)
 
             # Process Images
             for img in doc.xpath('//img'):
                 src = img.attrib.get('src')
                 if src:
-                    abs_asset = urllib.parse.urljoin(self.base_url, src)
+                    abs_asset = self.resolve_internal_url(src)
                     parsed_asset = urllib.parse.urlparse(abs_asset)
                     if parsed_asset.netloc.lower() == self.parsed_base.netloc.lower():
-                        local_path = parsed_asset.path.lstrip('/')
-                        base_path_stripped = self.parsed_base.path.lstrip('/')
-                        if local_path.startswith(base_path_stripped):
-                            local_path = local_path[len(base_path_stripped):]
-                        
-                        self.assets_to_download.add((abs_asset, local_path))
-                        img.attrib['src'] = local_path
+                        if parsed_asset.path.startswith(self.parsed_base.path):
+                            local_path = parsed_asset.path.lstrip('/')
+                            base_path_stripped = self.parsed_base.path.lstrip('/')
+                            if local_path.startswith(base_path_stripped):
+                                local_path = local_path[len(base_path_stripped):]
+                            self.assets_to_download.add((abs_asset, local_path))
+                            img.attrib['src'] = local_path
+                        else:
+                            img.attrib['src'] = self.get_relative_site_path(src)
 
             # Process Input Images
             for inp in doc.xpath('//input[@type="image"]'):
                 src = inp.attrib.get('src')
                 if src:
-                    abs_asset = urllib.parse.urljoin(self.base_url, src)
+                    abs_asset = self.resolve_internal_url(src)
                     parsed_asset = urllib.parse.urlparse(abs_asset)
                     if parsed_asset.netloc.lower() == self.parsed_base.netloc.lower():
-                        local_path = parsed_asset.path.lstrip('/')
-                        base_path_stripped = self.parsed_base.path.lstrip('/')
-                        if local_path.startswith(base_path_stripped):
-                            local_path = local_path[len(base_path_stripped):]
-                        
-                        self.assets_to_download.add((abs_asset, local_path))
-                        inp.attrib['src'] = local_path
+                        if parsed_asset.path.startswith(self.parsed_base.path):
+                            local_path = parsed_asset.path.lstrip('/')
+                            base_path_stripped = self.parsed_base.path.lstrip('/')
+                            if local_path.startswith(base_path_stripped):
+                                local_path = local_path[len(base_path_stripped):]
+                            self.assets_to_download.add((abs_asset, local_path))
+                            inp.attrib['src'] = local_path
+                        else:
+                            inp.attrib['src'] = self.get_relative_site_path(src)
 
         # --- Ensure UTF-8 Meta Tag is present and correct ---
         
         # Remove any old Content-Type meta tags
         for meta in doc.xpath('//meta[translate(@http-equiv, "CONTENT-TYPE", "content-type")="content-type"]'):
+            meta.getparent().remove(meta)
+        for meta in doc.xpath('//meta[translate(@http-equiv, "CONTENT-STYLE-TYPE", "content-style-type")="content-style-type"]'):
             meta.getparent().remove(meta)
         for meta in doc.xpath('//meta[@charset]'):
             meta.getparent().remove(meta)
@@ -385,7 +443,10 @@ class Parser:
             meta_utf8 = html.Element('meta', charset='utf-8')
             head_tags[0].insert(0, meta_utf8)
 
-        # Return clean HTML string
-        return html.tostring(doc, encoding='unicode', method='html')
+        # Return clean HTML string with modern DOCTYPE
+        html_str = html.tostring(doc, encoding='unicode', method='html')
+        # Standardize HTML doctype to modern HTML5 standard
+        html_str = re.sub(r'^\s*(<!DOCTYPE[^>]*>|<\?xml[^>]*>)?\s*', '<!DOCTYPE html>\n', html_str, flags=re.IGNORECASE)
+        return html_str
 
 

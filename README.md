@@ -9,7 +9,7 @@ Motivation:
 ## Features
 
 1. Read all pages of the given phpBB forum, or one of its sub-forums.
-2. Read forum as anonymous or authenticated user.
+2. Read forum as anonymous or authenticated user (for privet forum access).
 3. Convert, normalize and save pages as static HTML files in local folder.
 4. Optionally re-saving forum's static files (inner CSS and images) in local folder.
 5. Continue a paused/stopped process or redo it.
@@ -18,7 +18,7 @@ Motivation:
 ## Main process
 
 1. Get to forum's main page.
-2. Optional authenticate as a registered user (with given credentials).
+2. Authenticate as a registered user (with given credentials) if this option selected.
 3. Crawl forum's "pages" and for each one:
     1. Save its HTML content.
     2. Process and update HTML, normalizing it (remove unneeded tags, update links, etc.)
@@ -54,9 +54,3 @@ URL: `https://movies.israel.net/forumnew/viewtopic.php?t=1402&postdays=0&postord
 - Relevant parameters: `t` (topic number), `start` (pagination of posts)
 
 Canonical name: `topic_1402_page_3.html`
-
-## Notes
-
-- External links shouldn't be crawled.
-- Not all internal links should be crawled.
-- Same canonical page shouldn't be crawled more than once.

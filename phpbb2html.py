@@ -132,7 +132,7 @@ async def crawl_forum(args):
 
     # 5. Initialize Engine Components
     crawler = Crawler(base_url=args.url, concurrency=args.concurrency)
-    parser = Parser(base_url=args.url, save_assets=args.imgs)
+    parser = Parser(base_url=args.url, save_assets=args.imgs, crawl_author_search=args.crawl_author_search)
     
     # 6. Perform Authentication if requested
     credentials = handle_authentication(args.authenticate)
@@ -192,7 +192,7 @@ async def crawl_forum(args):
             parser.discovered_links.clear()
             
             # Normalize and clean HTML
-            normalized_html = parser.normalize_html(html_content)
+            normalized_html = parser.normalize_html(html_content, encoding=crawler.last_encoding, canonical_name=canonical_name)
             
             # Write static file
             out_file_path = os.path.join(output_dir, canonical_name)
@@ -240,16 +240,36 @@ async def crawl_forum(args):
                     elif page_type == "index":
                         is_in_scope = True
 
+                    # 5. If it's a search_author page, allow it if found on a topic or page belonging to sub-forum 7
+                    elif page_type == "search_author":
+                        if page_sub_forum_id == sub_forum_id:
+                            is_in_scope = True
+
                 if is_in_scope:
                     # Strip any anchor parts from canonical name when inserting in queue
                     queue_canonical = link_canonical.split('#')[0]
                     # Also strip anchor from link when adding to queue to avoid duplicates
                     queue_url = abs_link.split('#')[0]
                     
+                    if page_type == "search_author":
+                        # Check if it is a pagination page (start > 0)
+                        parsed_link = urllib.parse.urlparse(abs_link)
+                        link_params = urllib.parse.parse_qs(parsed_link.query)
+                        start_param = link_params.get("start")
+                        start_val = int(start_param[0]) if start_param else 0
+                        
+                        if start_val > 0:
+                            priority = 0  # Highest priority: active search pagination
+                        else:
+                            priority = 1  # Medium priority: new search initiation
+                    else:
+                        priority = 2  # Lowest priority: regular pages
+                        
                     storage.add_to_queue(
                         original_url=queue_url,
                         canonical_name=queue_canonical,
-                        parent_sub_forum_id=sub_forum_id
+                        parent_sub_forum_id=sub_forum_id,
+                        priority=priority
                     )
             
             # Save downloaded static assets
@@ -291,6 +311,55 @@ async def crawl_forum(args):
     print(f"  Completed:     {stats['COMPLETED']}")
     print(f"  Failed:        {stats['FAILED']}")
     print(f"  Pending:       {stats['PENDING']}")
+    
+    # 9b. Write PHP routing redirection scripts in output directory
+    logger.info("Writing PHP redirection routing scripts...")
+    php_scripts = {
+        "viewforum.php": """<?php
+$f = isset($_GET['f']) ? intval($_GET['f']) : 0;
+$start = isset($_GET['start']) ? intval($_GET['start']) : 0;
+if ($f > 0) {
+    header("Location: forum_{$f}_start_{$start}.html", true, 302);
+    exit;
+}
+header("Location: index.html", true, 302);
+exit;
+""",
+        "viewtopic.php": """<?php
+$t = isset($_GET['t']) ? intval($_GET['t']) : 0;
+$start = isset($_GET['start']) ? intval($_GET['start']) : 0;
+if ($t > 0) {
+    header("Location: topic_{$t}_start_{$start}.html", true, 302);
+    exit;
+}
+header("Location: index.html", true, 302);
+exit;
+""",
+        "profile.php": """<?php
+$u = isset($_GET['u']) ? intval($_GET['u']) : 0;
+if ($u > 0) {
+    header("Location: profile_{$u}.html", true, 302);
+    exit;
+}
+header("Location: index.html", true, 302);
+exit;
+""",
+        "memberlist.php": """<?php
+$start = isset($_GET['start']) ? intval($_GET['start']) : 0;
+header("Location: memberlist_start_{$start}.html", true, 302);
+exit;
+"""
+    }
+    
+    for filename, content in php_scripts.items():
+        script_path = os.path.join(output_dir, filename)
+        try:
+            with open(script_path, "w", encoding="utf-8") as f:
+                f.write(content)
+            logger.debug(f"Saved PHP routing script: {script_path}")
+        except Exception as pe:
+            logger.warning(f"Failed to write PHP routing script {filename}: {pe}")
+            
     logger.info("Process finished successfully!")
 
 def main():
@@ -332,6 +401,11 @@ def main():
         "--redo",
         action="store_true",
         help="Ignore previous progress, reset database and start crawl from scratch"
+    )
+    parser.add_argument(
+        "--crawl-author-search",
+        action="store_true",
+        help="Enable crawling of author search results pages (inactive by default)"
     )
     parser.add_argument(
         "-m", "--max-pages",
