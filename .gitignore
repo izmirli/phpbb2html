@@ -108,3 +108,14 @@ venv.bak/
 
 # misc
 .flake8
+
+# Local dynamic database and output folders
+html-forum/
+*.db
+*.sqlite
+
+# Local internal planning documents and instruction files
+phpbb2html-prd.md
+phpbb2html-tdd.md
+Start prompt.txt
+example/

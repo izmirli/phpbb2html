@@ -1,0 +1,40 @@
+[project]
+name = "phpbb2html"
+description = "cli tool to convert old phpBB 2.x forums into static HTML archive"
+version = "1.1.0"
+requires-python = ">=3.14"
+dependencies = [
+    "httpx>=0.27.0",
+    "lxml>=5.1.0",
+    "python-dotenv>=1.0.1",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+]
+
+[tool.ruff]
+# Set the maximum line length to 119 characters
+line-length = 119
+
+[tool.ruff.lint]
+# Extend standard rules with Warnings, Complexity, Naming, Docstrings, Security, Shadowing, Comprehensions, Logging, Quotes, and Ruff-specific checks
+extend-select = ["W", "C90", "N", "D", "S", "A", "C4", "LOG", "Q", "RUF"]
+
+[tool.ruff.lint.mccabe]
+# Increase max-complexity to 20 for complex dynamic URL parsing and HTML normalizations
+max-complexity = 20
+
+[tool.ruff.lint.per-file-ignores]
+# Ignore assert violations, naming/shadowing, and docstring checks in tests
+"tests/**/*.py" = ["S101", "D", "A002"]
+# Ignore sequential cyclomatic complexity and quiet decode fallback in parser.py
+"parser.py" = ["C901", "S110"]
+# Ignore complexity in the main CLI orchestrator script
+"phpbb2html.py" = ["C901"]
+
+[tool.ruff.lint.pydocstyle]
+# Enforce PEP 257 docstring style conventions
+convention = "pep257"
