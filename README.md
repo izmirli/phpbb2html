@@ -1,5 +1,9 @@
 # phpbb2html - Convert phpBB forum to static HTML files
 
+[![CI Tests](https://github.com/izmirli/phpbb2html/actions/workflows/tests.yml/badge.svg)](https://github.com/izmirli/phpbb2html/actions)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
+[![Python Version](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue.svg)](https://www.python.org/)
+
 `phpbb2html` is a command-line utility designed to convert your old dynamic **phpBB 2.x** forums (that use DB and PHP scripts) into fully static, efficient, secure, economical, and portable HTML archives.
 
 ---
